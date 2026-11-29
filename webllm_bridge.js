@@ -9,7 +9,8 @@ const HUB_CORE_URL = `${HUB_BASE_URL}/hub-core.js`;
 
 const MODEL_STORAGE_KEY = "selected_webllm_model";
 const DIAGNOSTICS_STORAGE_KEY = "home-master_diagnostics_v1";
-const DEFAULT_MODEL = "Qwen2.5-3B-Instruct-q4f16_1-MLC";
+const HUB_APP_ID = "homemaster";
+const DEFAULT_MODEL = "Llama-3.2-3B-Instruct-q4f16_1-MLC";
 
 const ALLOWED_FAMILIES = [
   "Qwen",
@@ -46,6 +47,7 @@ const FALLBACK_MODELS = [
 let webllmModule = null;
 let hubCoreModule = null;
 let webllmHubModule = null;
+let syncedHubResult = null;
 let engine = null;
 let activeModelId = localStorage.getItem(MODEL_STORAGE_KEY) || DEFAULT_MODEL;
 let currentProgress = {
@@ -165,22 +167,26 @@ async function loadSyncedModels() {
   let preferredDefault = DEFAULT_MODEL;
 
   try {
-    if (webllmHubModule && typeof webllmHubModule.loadSyncedModels === "function") {
-      const synced = await webllmHubModule.loadSyncedModels({
-        appId: "home-master",
-        webllm,
+    if (webllmHubModule && typeof webllmHubModule.syncWebLLMModels === "function") {
+      const synced = await webllmHubModule.syncWebLLMModels(webllm, {
+        appId: HUB_APP_ID,
+        storageKey: MODEL_STORAGE_KEY,
         fallbackModels: FALLBACK_MODELS,
       });
       if (synced?.models?.length) {
+        syncedHubResult = synced;
         selectedList = synced.models.map((m) => ({
           id: m.id,
           label: m.label || m.id,
           vramMB: m.vramMB || 0,
+          cached: Boolean(m.cached),
         }));
-        preferredDefault = synced.defaultModel || DEFAULT_MODEL;
+        preferredDefault = synced.activeModel || synced.defaultModel || DEFAULT_MODEL;
       }
     }
-  } catch (_) {}
+  } catch (err) {
+    console.warn("[HomeMaster] webllm-hub.js syncWebLLMModels failed, using direct fallback:", err);
+  }
 
   if (selectedList.length === 0) {
     try {
@@ -205,8 +211,10 @@ async function loadSyncedModels() {
           label: m.label || m.id,
           vramMB: m.vramMB || 0,
         }));
-        const appDefault = registry?.defaults?.apps?.["home-master"];
-        const candidateDefault = appDefault || registry.defaultModel;
+        const appDefault =
+          registry?.defaults?.apps?.[HUB_APP_ID] ||
+          registry?.defaults?.apps?.["home-master"];
+        const candidateDefault = appDefault || registry?.defaults?.global || registry.defaultModel;
         preferredDefault = builtInIds.has(candidateDefault)
           ? candidateDefault
           : validModels[0].id;
@@ -351,16 +359,31 @@ window.HomeMasterWebLLM = {
         } catch (_) {}
       }
 
-      engine = await webllm.CreateMLCEngine(targetId, {
-        initProgressCallback: (report) => {
-          currentProgress = {
-            text: report.text || "Loading WebLLM model...",
-            progress: typeof report.progress === "number" ? report.progress : 0,
-            isLoaded: false,
-            modelId: targetId,
-          };
-        },
-      });
+      const initProgressCallback = (report) => {
+        currentProgress = {
+          text: report.text || "Loading WebLLM model...",
+          progress: typeof report.progress === "number" ? report.progress : 0,
+          isLoaded: false,
+          modelId: targetId,
+        };
+      };
+
+      await tryLoadHubSdks();
+      const appConfig = syncedHubResult?.appConfig || webllm.prebuiltAppConfig;
+      if (
+        webllmHubModule &&
+        typeof webllmHubModule.createHubMLCEngine === "function"
+      ) {
+        engine = await webllmHubModule.createHubMLCEngine(webllm, targetId, {
+          appConfig,
+          initProgressCallback,
+        });
+      } else {
+        engine = await webllm.CreateMLCEngine(targetId, {
+          appConfig,
+          initProgressCallback,
+        });
+      }
 
       currentProgress = {
         text: `Ready: ${targetId}`,
@@ -421,6 +444,50 @@ window.HomeMasterWebLLM = {
     }
   },
 
+  async generateChatJson(messagesJson, maxTokens = 750, temperature = 0.3) {
+    try {
+      if (!engine) {
+        return JSON.stringify({
+          ok: false,
+          error: "WebLLM engine is not initialized.",
+        });
+      }
+
+      const parsed = JSON.parse(messagesJson || "[]");
+      const messages = Array.isArray(parsed)
+        ? parsed
+            .filter((m) => m && typeof m.role === "string" && typeof m.content === "string")
+            .map((m) => ({ role: m.role, content: m.content }))
+        : [];
+
+      if (messages.length === 0) {
+        return JSON.stringify({
+          ok: false,
+          error: "No chat messages provided.",
+        });
+      }
+
+      const reply = await engine.chat.completions.create({
+        messages,
+        max_tokens: maxTokens,
+        temperature,
+      });
+
+      const content = reply?.choices?.[0]?.message?.content || "";
+      return JSON.stringify({
+        ok: true,
+        content,
+        modelId: activeModelId,
+      });
+    } catch (err) {
+      recordWebDiagnostic("generateChatJson", err);
+      return JSON.stringify({
+        ok: false,
+        error: String(err),
+      });
+    }
+  },
+
   async purgeCacheJson(modelId) {
     try {
       const webllm = await ensureWebLLM();
@@ -430,6 +497,66 @@ window.HomeMasterWebLLM = {
       return JSON.stringify({ ok: true });
     } catch (err) {
       return JSON.stringify({ ok: false, error: String(err) });
+    }
+  },
+};
+
+window.HomeMasterNotifications = {
+  isSupported() {
+    return typeof window !== "undefined" && "Notification" in window;
+  },
+
+  getPermission() {
+    if (typeof window === "undefined" || !("Notification" in window)) {
+      return "unsupported";
+    }
+    return Notification.permission || "default";
+  },
+
+  async requestPermission() {
+    if (typeof window === "undefined" || !("Notification" in window)) {
+      return "unsupported";
+    }
+    try {
+      const result = await Notification.requestPermission();
+      return result || "default";
+    } catch (err) {
+      recordWebDiagnostic("Notification.requestPermission", err);
+      return Notification.permission || "denied";
+    }
+  },
+
+  async showNotification(title, body, tag = "homemaster-alert") {
+    if (typeof window === "undefined" || !("Notification" in window)) {
+      return false;
+    }
+    if (Notification.permission !== "granted") {
+      return false;
+    }
+    const options = {
+      body: String(body || ""),
+      tag: String(tag || "homemaster-alert"),
+      icon: "./icons/Icon-192.png",
+      badge: "./icons/Icon-192.png",
+      renotify: true,
+    };
+    try {
+      if ("serviceWorker" in navigator) {
+        const reg = await navigator.serviceWorker.ready;
+        if (reg && typeof reg.showNotification === "function") {
+          await reg.showNotification(String(title || "HomeMaster"), options);
+          return true;
+        }
+      }
+    } catch (err) {
+      recordWebDiagnostic("sw.showNotification", err);
+    }
+    try {
+      new Notification(String(title || "HomeMaster"), options);
+      return true;
+    } catch (err) {
+      recordWebDiagnostic("Notification.ctor", err);
+      return false;
     }
   },
 };
